@@ -21,6 +21,23 @@ def finish_group(db, group_id, channel_id):
     else:                        # 作成に成功 → 予約を確定する
         store.confirm_group(db, group_id, channel_id)
 
+# チャンネル作成まで含めて、グループを作る
+def create_group(db, interest_id, members, create_channel):
+    group_id = try_create_group(db, interest_id, members)
+    if group_id is None:  # 仮確保できなければ、ここで終了
+        return None
+
+    try:
+        channel_id = create_channel()
+    except Exception:     # 通信エラー、権限不足など
+        store.release_group(db, group_id)
+        raise             # エラーは呼び出し元にも知らせる
+
+    finish_group(db, group_id, channel_id)
+    if channel_id is None:  # 取り消した時は、グループIDを返さない
+        return None
+    return group_id
+
 
 # --- ここから下はテスト（直接実行した時だけ動く） ---
 if __name__ == "__main__":
@@ -34,12 +51,17 @@ if __name__ == "__main__":
             store.select_interest(db, user_id, interest_id)
             store.request_participation(db, user_id, interest_id)
 
-        # テスト1：チャンネル作成に失敗 → 4人は待機に戻る
-        group_id = try_create_group(db, interest_id, users)
-        finish_group(db, group_id, None)
+        def fail():
+            raise ConnectionError("通信エラー")
+
+        def success():
+            return "9001"
+
+        try:
+            create_group(db, interest_id, users, fail)
+        except ConnectionError:
+            print("エラー発生")
         print(store.waiting_users(db, interest_id))
 
-        # テスト2：チャンネル作成に成功 → 待機する人はいなくなる
-        group_id = try_create_group(db, interest_id, users)
-        finish_group(db, group_id, "9001")        # 9001は架空のID
+        create_group(db, interest_id, users, success)
         print(store.waiting_users(db, interest_id))
