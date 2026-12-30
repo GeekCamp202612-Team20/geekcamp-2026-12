@@ -1,9 +1,6 @@
 """趣味の選択と自由入力による登録。"""
 
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
-from pathlib import Path
 
 from prototypes.sqlite import database as store
 
@@ -22,13 +19,10 @@ INITIAL_HOBBIES = (
 )
 
 # DBを開き、初期趣味を登録する
-@contextmanager
-def open_database(path: str | Path) -> Iterator[sqlite3.Connection]:
-    """共通DBを開き、利用者の作成枠を使わずに初期趣味を補う。"""
-    with store.open_database(path) as db:
-        for name in INITIAL_HOBBIES:
-            store.create_interest(db, name)
-        yield db
+def initialize_hobbies(db: sqlite3.Connection) -> None:
+    """利用者の作成枠を使わず、未登録の初期趣味を追加する。"""
+    for name in INITIAL_HOBBIES:
+        store.create_interest(db, name)
 
 # DBから選択可能な趣味一覧を取得する
 def list_hobbies(db: sqlite3.Connection) -> list[store.Interest]:

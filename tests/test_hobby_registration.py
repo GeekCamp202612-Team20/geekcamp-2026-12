@@ -22,14 +22,21 @@ EXPECTED_NAMES = [
 
 class HobbyRegistrationTests(unittest.TestCase):
     def setUp(self):
-        context = hobbies.open_database(":memory:")
+        context = store.open_database(":memory:")
         self.db = context.__enter__()
         self.addCleanup(context.__exit__, None, None, None)
+        hobbies.initialize_hobbies(self.db)
+
+    def test_reinitialize_on_same_connection(self):
+        initial = hobbies.list_hobbies(self.db)
+        hobbies.initialize_hobbies(self.db)
+        self.assertEqual(hobbies.list_hobbies(self.db), initial)
 
     def test_initial_hobbies_survive_reopening(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "test.sqlite"
-            with hobbies.open_database(path) as db:
+            with store.open_database(path) as db:
+                hobbies.initialize_hobbies(db)
                 initial = hobbies.list_hobbies(db)
                 self.assertEqual([item.name for item in initial], EXPECTED_NAMES)
                 self.assertEqual(
@@ -38,7 +45,8 @@ class HobbyRegistrationTests(unittest.TestCase):
                 )
                 added = hobbies.add_hobby(db, "1", "将棋")
                 custom = store.Interest(added.interest_id, "将棋")
-            with hobbies.open_database(path) as db:
+            with store.open_database(path) as db:
+                hobbies.initialize_hobbies(db)
                 self.assertEqual(hobbies.list_hobbies(db), initial + [custom])
                 self.assertEqual(store.list_user_interests(db, "1"), [custom])
                 with self.assertRaisesRegex(ValueError, "1人につき1つ"):
@@ -49,7 +57,8 @@ class HobbyRegistrationTests(unittest.TestCase):
             path = Path(directory) / "existing.sqlite"
             with store.open_database(path) as db:
                 original = hobbies.add_hobby(db, "1", "読書")
-            with hobbies.open_database(path) as db:
+            with store.open_database(path) as db:
+                hobbies.initialize_hobbies(db)
                 self.assertCountEqual([item.name for item in hobbies.list_hobbies(db)], EXPECTED_NAMES)
                 self.assertEqual(
                     store.list_user_interests(db, "1"), [store.Interest(original.interest_id, "読書")]
