@@ -2,17 +2,17 @@
 # 実行：python -m unittest tests.test_channel_manager -v
 # 本物のDiscordにはつながず、偽物のサーバー（FakeGuild）で確認する。
 
-import contextlib
 import types
 import unittest
 
 import aiohttp
 import discord
 
-from prototypes.sqlite import database as store
 from services import channel_manager
+from services.channel_manager import CREATED, FAILED, UNKNOWN
 
 USERS = ["1001", "1002", "1003", "1004"]
+GROUP_ID = 1
 
 
 def server_error():
@@ -72,49 +72,33 @@ class FakeGuild:
         return list(self.channels)
 
 
-class ChannelManagerTest(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        stack = contextlib.ExitStack()
-        self.addCleanup(stack.close)
-        self.db = stack.enter_context(store.open_database(":memory:"))
-        self.interest_id = store.create_interest(self.db, "ゲーム").interest_id
-        for user_id in USERS + ["1005"]:
-            store.register_user(self.db, user_id)
-            store.select_interest(self.db, user_id, self.interest_id)
-        for user_id in USERS:  # 1005 は参加希望を出していない（AC-01）
-            store.request_participation(self.db, user_id, self.interest_id)
+class ChannelNameTest(unittest.TestCase):
+    def test_番号が趣味名の前に来る(self):
+        self.assertEqual(channel_manager.channel_name(1, "ゲーム"), "交流-1-ゲーム")
 
+    def test_趣味名は共通DBと同じ20文字までにする(self):
+        name = channel_manager.channel_name(3, "あ" * 30)
+        self.assertEqual(name, "交流-3-" + "あ" * 20)
+
+
+class CreateGroupChannelTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
         original_wait = channel_manager.RETRY_WAIT_SECONDS
         channel_manager.RETRY_WAIT_SECONDS = 0  # テストでは待たない
         self.addCleanup(setattr, channel_manager, "RETRY_WAIT_SECONDS", original_wait)
-
         self.guild = FakeGuild()
 
-    async def create(self, user_ids=USERS):
-        return await channel_manager.create_group_with_channel(
-            self.db, self.guild, self.interest_id, user_ids
-        )
-
-    def waiting(self):
-        return store.waiting_users(self.db, self.interest_id)
+    async def create(self):
+        return await channel_manager.create_group_channel(self.guild, GROUP_ID, "ゲーム", USERS)
 
     # --- 成功 ---
 
-    async def test_成功するとチャンネルができてグループが確定する(self):
-        group = await self.create()
-
-        self.assertIsNotNone(group)
-        self.assertEqual(group.channel_id, "9001")
-        self.assertEqual(group.interest_name, "ゲーム")
-        self.assertEqual(group.user_ids, tuple(USERS))
-        self.assertEqual(self.waiting(), [])  # 4人とも待機から外れる
-        self.assertEqual(store.pending_groups(self.db), [])
-
-    async def test_チャンネル名と説明欄にグループIDが入る(self):
-        group = await self.create()
+    async def test_成功するとチャンネルIDが返る(self):
+        result = await self.create()
+        self.assertEqual(result, (CREATED, "9001"))
         channel = self.guild.channels[0]
-        self.assertEqual(channel.name, f"交流-ゲーム-{group.group_id}")
-        self.assertEqual(channel.topic, f"交流支援Bot group:{group.group_id}")
+        self.assertEqual(channel.name, "交流-1-ゲーム")
+        self.assertEqual(channel.topic, "交流支援Bot group:1")
 
     async def test_メンバーとBotだけが見られる(self):
         await self.create()
@@ -128,112 +112,67 @@ class ChannelManagerTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(member.read_message_history)
         self.assertTrue(overwrites["bot"].view_channel)
         self.assertTrue(overwrites["bot"].manage_channels)
-        self.assertNotIn("member-1005", overwrites)
 
-    # --- 成立しない ---
+    # --- 作成失敗（FAILED） ---
 
-    async def test_3人ではチャンネルを作らない(self):
-        group = await self.create(USERS[:3])  # AC-03
-        self.assertIsNone(group)
-        self.assertEqual(self.guild.create_calls, 0)
-        self.assertEqual(len(self.waiting()), 4)
-
-    # --- 失敗 ---
-
-    async def test_権限不足ならやり直さずに全員を待機に戻す(self):
+    async def test_権限不足ならやり直さずに失敗を返す(self):
         self.guild.create_errors = [forbidden()]
-        group = await self.create()
-
-        self.assertIsNone(group)
+        self.assertEqual(await self.create(), (FAILED, None))
         self.assertEqual(self.guild.create_calls, 1)
-        self.assertEqual(self.waiting(), USERS)
-        self.assertEqual(store.pending_groups(self.db), [])
 
-    async def test_一時的なエラーの後はやり直して成功する(self):
+    async def test_サーバーにいないメンバーがいたら作らずに失敗を返す(self):
+        self.guild = FakeGuild(member_ids=USERS[:3])
+        self.assertEqual(await self.create(), (FAILED, None))
+        self.assertEqual(self.guild.create_calls, 0)
+
+    async def test_再試行しても作れなければ失敗を返す(self):
+        self.guild.create_errors = [server_error()] * channel_manager.MAX_ATTEMPTS
+        self.assertEqual(await self.create(), (FAILED, None))
+        self.assertEqual(self.guild.create_calls, 2)  # 初回 + 再試行1回
+
+    # --- 再試行 ---
+
+    async def test_一時的なエラーの後は1回やり直して成功する(self):
         self.guild.create_errors = [server_error()]
-        group = await self.create()
-
-        self.assertIsNotNone(group)
+        result = await self.create()
+        self.assertEqual(result.status, CREATED)
         self.assertEqual(self.guild.create_calls, 2)
         self.assertEqual(len(self.guild.channels), 1)
 
     async def test_通信エラーの後もやり直して成功する(self):
         self.guild.create_errors = [aiohttp.ClientConnectionError()]
-        group = await self.create()
-        self.assertIsNotNone(group)
-        self.assertEqual(self.guild.create_calls, 2)
+        self.assertEqual((await self.create()).status, CREATED)
 
     async def test_作れていたのにエラーになった場合は作り直さない(self):
         self.guild.create_errors = [("created", server_error())]
-        group = await self.create()
-
-        self.assertIsNotNone(group)
-        self.assertEqual(group.channel_id, "9001")
+        self.assertEqual(await self.create(), (CREATED, "9001"))
         self.assertEqual(self.guild.create_calls, 1)  # 2つ目を作っていない
         self.assertEqual(len(self.guild.channels), 1)
 
-    async def test_最大回数まで失敗したら全員を待機に戻す(self):
-        self.guild.create_errors = [server_error()] * channel_manager.MAX_ATTEMPTS
-        group = await self.create()
+    # --- 結果不明（UNKNOWN） ---
 
-        self.assertIsNone(group)
-        self.assertEqual(self.guild.create_calls, channel_manager.MAX_ATTEMPTS)
-        self.assertEqual(self.waiting(), USERS)
-
-    async def test_作れたか確認できなければ仮確保を残す(self):
+    async def test_作れたか確認できなければ結果不明を返す(self):
         self.guild.create_errors = [server_error()]
         self.guild.fetch_errors = [server_error()]
-        group = await self.create()
+        self.assertEqual(await self.create(), (UNKNOWN, None))
+        self.assertEqual(self.guild.create_calls, 1)  # 分からないまま作り直さない
 
-        self.assertIsNone(group)
-        self.assertEqual(len(store.pending_groups(self.db)), 1)
-        self.assertEqual(self.waiting(), [])  # 仮確保中は候補に出ない
 
-    async def test_サーバーにいないメンバーがいたら解除する(self):
-        self.guild = FakeGuild(member_ids=USERS[:3])
-        with self.assertRaises(discord.NotFound):
-            await self.create()
-
-        self.assertEqual(self.guild.create_calls, 0)
-        self.assertEqual(store.pending_groups(self.db), [])
-        self.assertEqual(self.waiting(), USERS)
-
-    # --- 起動時の復旧 ---
-
-    async def test_復旧_チャンネルがあれば確定し_なければ解除する(self):
-        group_found = store.reserve_group(self.db, self.interest_id, USERS)
-        self.guild.channels.append(
-            FakeTextChannel(9100, "交流-ゲーム", channel_manager.channel_topic(group_found), {})
+class CheckGroupChannelTest(unittest.IsolatedAsyncioTestCase):
+    async def test_チャンネルがあれば作成済みを返す(self):
+        guild = FakeGuild()
+        guild.channels.append(
+            FakeTextChannel(9100, "交流-1-ゲーム", channel_manager.channel_topic(1), {})
         )
-        results = await channel_manager.recover_pending_groups(self.db, self.guild)
-        self.assertEqual(results, {group_found: "confirmed"})
-        self.assertEqual(self.waiting(), [])
+        self.assertEqual(await channel_manager.check_group_channel(guild, 1), (CREATED, "9100"))
 
-        # もう1グループ：チャンネルがないので解除される
-        for user_id in USERS:
-            store.request_participation(self.db, user_id, self.interest_id)
-        other_interest = store.create_interest(self.db, "音楽").interest_id
-        for user_id in USERS:
-            store.select_interest(self.db, user_id, other_interest)
-            store.request_participation(self.db, user_id, other_interest)
-        group_missing = store.reserve_group(self.db, other_interest, USERS)
-        results = await channel_manager.recover_pending_groups(self.db, self.guild)
-        self.assertEqual(results, {group_missing: "released"})
-        self.assertEqual(store.waiting_users(self.db, other_interest), USERS)
+    async def test_チャンネルがなければ失敗を返す(self):
+        self.assertEqual(await channel_manager.check_group_channel(FakeGuild(), 1), (FAILED, None))
 
-    async def test_復旧_確認できなければ残し_作成中のグループには触らない(self):
-        group_id = store.reserve_group(self.db, self.interest_id, USERS)
-
-        self.guild.fetch_errors = [server_error()]
-        results = await channel_manager.recover_pending_groups(self.db, self.guild)
-        self.assertEqual(results, {group_id: "unknown"})
-        self.assertEqual(len(store.pending_groups(self.db)), 1)
-
-        channel_manager._creating_group_ids.add(group_id)
-        self.addCleanup(channel_manager._creating_group_ids.discard, group_id)
-        results = await channel_manager.recover_pending_groups(self.db, self.guild)
-        self.assertEqual(results, {})
-        self.assertEqual(len(store.pending_groups(self.db)), 1)
+    async def test_確認できなければ結果不明を返す(self):
+        guild = FakeGuild()
+        guild.fetch_errors = [server_error()]
+        self.assertEqual(await channel_manager.check_group_channel(guild, 1), (UNKNOWN, None))
 
 
 if __name__ == "__main__":
