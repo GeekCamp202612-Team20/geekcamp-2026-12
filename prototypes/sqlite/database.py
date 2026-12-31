@@ -14,6 +14,8 @@ MIN_GROUP_SIZE = 4
 MAX_GROUP_SIZE = 6
 # 1人につき、グループ所属は2つまで。
 MAX_ACTIVE_GROUPS = 2
+# チャンネル名の文字数制限
+MAX_INTEREST_NAME_LENGTH = 20
 
 class Interest(NamedTuple):
     id: int
@@ -99,6 +101,8 @@ def create_interest(
     name = name.strip()
     if not name:
         raise ValueError("趣味名を入力してください")
+    if len(name) > MAX_INTEREST_NAME_LENGTH:
+        raise ValueError("20文字以内で入力して下さい。")
 
     with _write_transaction(database):
         existing = database.execute("SELECT id FROM interests WHERE name = ?", (name,)).fetchone()
