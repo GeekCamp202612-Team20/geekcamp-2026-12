@@ -1,5 +1,7 @@
 import asyncio  # asyncの関数を動かすための標準ライブラリ
 
+from services.conversation import send_question  # 質問を投稿する関数
+
 # --- 読み込み：だいさんの共通DB（prototypes/sqlite）を store という名前で使う ---
 from prototypes.sqlite import database as store
 
@@ -24,7 +26,7 @@ def finish_group(db, group_id, channel_id):
 # チャンネル作成まで含めて、グループを作る
 # 成功：グループID／作れない：None／例外：予約を取り消してエラーを伝える
 # 中で await を使うので async をつける
-async def create_group(db, interest_id, members, create_channel):
+async def create_group(db, interest_id, members, create_channel, post_question=None):
     # 1. グループを仮確保する（DBだけの処理なので await は不要）
     group_id = try_create_group(db, interest_id, members)
     if group_id is None:  # 条件に合わないので、チャンネルは作らずに終了
@@ -41,8 +43,13 @@ async def create_group(db, interest_id, members, create_channel):
     finish_group(db, group_id, channel_id)
     if channel_id is None:  # 取り消したので、グループIDは返さない
         return None
+        # 4. 確定した後で、質問を投稿する
+    if post_question is not None:
+        try:
+            await post_question(channel_id)
+        except Exception as error:  # 投稿に失敗しても、グループは解除しない
+            print(f"質問の投稿に失敗しました: {error}")
     return group_id
-
 
 # --- ここから下はテスト（直接実行した時だけ動く） ---
 async def main():  # 中で await を使うので async
@@ -72,7 +79,14 @@ async def main():  # 中で await を使うので async
         print(store.waiting_users(db, interest_id))  # 期待：4人のID
 
         # テスト2：成功したら、4人が待機から外れるか確認
-        await create_group(db, interest_id, users, success)
+        class FakeChannel:  # 本物のDiscordの代わり
+            async def send(self, text):
+                print(text)
+
+        async def post(channel_id):
+            await send_question(FakeChannel(), "ゲーム")
+
+        await create_group(db, interest_id, users, success, post)       
         print(store.waiting_users(db, interest_id))  # 期待：[]
 
 

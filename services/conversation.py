@@ -36,6 +36,10 @@ def format_message(interest_name):
 
     return text
 
+# 成立したグループのチャンネルに、質問を投稿する
+async def send_question(channel, interest_name):
+    await channel.send(format_message(interest_name))  # 文章を作って送る
+
 
 
 if __name__ == "__main__":
