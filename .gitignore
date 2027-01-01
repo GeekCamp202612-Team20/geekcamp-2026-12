@@ -1,0 +1,8 @@
+# 秘密情報（Botのトークン）
+.env
+
+# 実行時に作られるDB
+*.sqlite
+
+# Pythonが自動で作るファイル
+__pycache__/
