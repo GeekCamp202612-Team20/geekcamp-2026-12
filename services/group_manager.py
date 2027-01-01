@@ -11,6 +11,10 @@ class ChannelResult(NamedTuple):
     channel_id: str | None = None  # created の時だけ入る
 
 
+# チャンネルを作成している最中のグループID（復旧処理で触らないためのメモ）
+creating_group_ids = set()
+
+
 # グループの仮確保（予約）をする。成功：グループID／失敗：None
 def try_create_group(db, interest_id, members):
     try:
@@ -38,7 +42,11 @@ async def create_group(db, interest_id, members, create_channel, post_question=N
 
     # 2. チャンネルを作る。予期しないエラーは呼び出し元へ伝わり、
     #    仮確保は残る（作られたか分からないので、復旧処理で確認する）
-    result = await create_channel(group_id)
+    creating_group_ids.add(group_id)  # 「作成中」とメモする
+    try:
+        result = await create_channel(group_id)
+    finally:  # 成功でもエラーでも、必ずメモを消す
+        creating_group_ids.discard(group_id)
 
     # 3. 結果の3種類に応じて処理する
     if result.status == "created":  # 作れた → 確定
@@ -55,6 +63,32 @@ async def create_group(db, interest_id, members, create_channel, post_question=N
             print(f"質問の投稿に失敗しました: {error}")
 
     return group_id, result.status
+
+
+# 仮確保のまま残ったグループを確認して、片付ける
+async def recover_pending_groups(db, check_channel):
+    for group in store.pending_groups(db):
+        if group.id in creating_group_ids:  # 作成中のグループは飛ばす
+            continue
+        # 待っている間に処理が終わったグループは飛ばす
+        if group.id not in [g.id for g in store.pending_groups(db)]:
+            continue
+        try:
+            result = await check_channel(group.id)
+            if result.status == "created":  # チャンネルがあった → 確定
+                finish_group(db, group.id, result.channel_id)
+            elif result.status == "failed":  # なかった → 解除
+                finish_group(db, group.id, None)
+            # unknown は仮確保のまま。次の回でまた確認する
+        except Exception as error:  # 1つ失敗しても、次のグループへ進む
+            print(f"復旧に失敗しました（group_id={group.id}）: {error}")
+
+
+# 一定の時間ごとに、復旧処理を繰り返す（300秒＝5分）
+async def recovery_loop(db, check_channel, interval_seconds=300):
+    while True:
+        await recover_pending_groups(db, check_channel)
+        await asyncio.sleep(interval_seconds)  # 待つ間も、Botは他の処理ができる
 
 
 # --- ここから下はテスト（直接実行した時だけ動く） ---
@@ -75,6 +109,19 @@ async def test(status):  # 1つの status を試す
         print("結果:", result)
         print("待機中:", store.waiting_users(db, interest_id))
         print("仮確保:", len(store.pending_groups(db)))
+
+        if status == "unknown":  # 残った仮確保を復旧してみる
+            async def fake_check(group_id):  # 偽物の確認：チャンネルはなかった
+                return ChannelResult("failed")
+
+            creating_group_ids.add(result[0])  # 作成中のふりをする
+            await recover_pending_groups(db, fake_check)
+            print("作成中は残る:", len(store.pending_groups(db)))
+
+            creating_group_ids.discard(result[0])  # 作成が終わった
+            await recover_pending_groups(db, fake_check)
+            print("復旧後の待機中:", store.waiting_users(db, interest_id))
+            print("復旧後の仮確保:", len(store.pending_groups(db)))
 
 
 async def main():
