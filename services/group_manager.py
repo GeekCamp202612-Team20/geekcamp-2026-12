@@ -66,7 +66,7 @@ async def create_group(db, interest_id, members, create_channel, post_question=N
 
 
 # 仮確保のまま残ったグループを確認して、片付ける
-async def recover_pending_groups(db, check_channel):
+async def recover_pending_groups(db, check_channel, post_recovered=None):
     for group in store.pending_groups(db):
         if group.id in creating_group_ids:  # 作成中のグループは飛ばす
             continue
@@ -77,6 +77,9 @@ async def recover_pending_groups(db, check_channel):
             result = await check_channel(group.id)
             if result.status == "created":  # チャンネルがあった → 確定
                 finish_group(db, group.id, result.channel_id)
+                if post_recovered is not None:  # 復旧できたグループにも質問を投稿
+                    names = {i.id: i.name for i in store.list_interests(db)}  # ID→趣味名
+                    await post_recovered(result.channel_id, names[group.interest_id])
             elif result.status == "failed":  # なかった → 解除
                 finish_group(db, group.id, None)
             # unknown は仮確保のまま。次の回でまた確認する
@@ -85,9 +88,9 @@ async def recover_pending_groups(db, check_channel):
 
 
 # 一定の時間ごとに、復旧処理を繰り返す（300秒＝5分）
-async def recovery_loop(db, check_channel, interval_seconds=300):
+async def recovery_loop(db, check_channel, post_recovered=None, interval_seconds=300):
     while True:
-        await recover_pending_groups(db, check_channel)
+        await recover_pending_groups(db, check_channel, post_recovered)
         await asyncio.sleep(interval_seconds)  # 待つ間も、Botは他の処理ができる
 
 
@@ -122,6 +125,18 @@ async def test(status):  # 1つの status を試す
             await recover_pending_groups(db, fake_check)
             print("復旧後の待機中:", store.waiting_users(db, interest_id))
             print("復旧後の仮確保:", len(store.pending_groups(db)))
+
+            async def found(group_id):  # 偽物の確認：チャンネルがあった
+                return ChannelResult("created", "9002")
+
+            async def fake_post(channel_id, interest_name):  # 偽物の投稿
+                print(f"復旧後の投稿: {channel_id} {interest_name}")
+
+            for user_id in users:  # もう一度、参加希望を出す
+                store.request_participation(db, user_id, interest_id)
+            await create_group(db, interest_id, users, fake_create)  # unknown になる
+            await recover_pending_groups(db, found, fake_post)
+            print("確定後の仮確保:", len(store.pending_groups(db)))
 
 
 async def main():
