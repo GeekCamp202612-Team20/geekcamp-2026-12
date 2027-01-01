@@ -73,13 +73,14 @@ async def check_group_channel(guild: discord.Guild, group_id: int) -> ChannelRes
     """仮確保のまま残ったグループの、チャンネルの有無を確認する（復旧用）。
 
     あれば CREATED、なければ FAILED、確認できなければ UNKNOWN を返す。
+    権限不足（403）や Discord の障害・通信エラーで一覧を見られないときも、
+    チャンネルの有無が分からないので UNKNOWN にする（呼び出し元は仮確保を維持する）。
+    例外として投げるのは、予期しない不具合だけ。
     """
     try:
         channel = await find_group_channel(guild, group_id)
-    except Exception as error:
-        if _is_temporary_error(error):
-            return ChannelResult(UNKNOWN)
-        raise
+    except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):
+        return ChannelResult(UNKNOWN)
     if channel is None:
         return ChannelResult(FAILED)
     return ChannelResult(CREATED, str(channel.id))

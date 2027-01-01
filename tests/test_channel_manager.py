@@ -174,6 +174,30 @@ class CheckGroupChannelTest(unittest.IsolatedAsyncioTestCase):
         guild.fetch_errors = [server_error()]
         self.assertEqual(await channel_manager.check_group_channel(guild, 1), (UNKNOWN, None))
 
+    async def test_一覧を見る権限がなければ結果不明を返す(self):
+        guild = FakeGuild()
+        guild.fetch_errors = [forbidden()]
+        self.assertEqual(await channel_manager.check_group_channel(guild, 1), (UNKNOWN, None))
+
+    async def test_予期しない不具合は例外のまま伝える(self):
+        guild = FakeGuild()
+        guild.fetch_errors = [TypeError("不具合")]
+        with self.assertRaises(TypeError):
+            await channel_manager.check_group_channel(guild, 1)
+
+
+class CreateAfterErrorCheckTest(unittest.IsolatedAsyncioTestCase):
+    async def test_作成エラー後の確認で権限不足なら結果不明を返す(self):
+        channel_manager_wait = channel_manager.RETRY_WAIT_SECONDS
+        channel_manager.RETRY_WAIT_SECONDS = 0
+        self.addCleanup(setattr, channel_manager, "RETRY_WAIT_SECONDS", channel_manager_wait)
+        guild = FakeGuild()
+        guild.create_errors = [server_error()]
+        guild.fetch_errors = [forbidden()]
+        result = await channel_manager.create_group_channel(guild, 1, "ゲーム", USERS)
+        self.assertEqual(result, (UNKNOWN, None))
+        self.assertEqual(guild.create_calls, 1)  # 分からないまま作り直さない
+
 
 if __name__ == "__main__":
     unittest.main()
