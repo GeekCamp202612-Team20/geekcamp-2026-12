@@ -44,6 +44,9 @@ class CommunityBot(discord.Client):
             guild = discord.Object(id=self.guild_id)
             self.tree.copy_global_to(guild=guild)
             await self.tree.sync(guild=guild)  # テストサーバーにはすぐ反映される
+            # 全サーバー向けに登録したものが残っていると、同じコマンドが2つ表示されるので消す
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
         else:
             await self.tree.sync()  # 全サーバー向け。反映に最大1時間ほどかかる
 
